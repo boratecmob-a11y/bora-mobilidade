@@ -1097,6 +1097,9 @@ app.get("/api/drivers/vehicles", auth, async (req, res) => {
       plate: vehicle.plate,
       status: vehicle.status,
       rejectionReason: vehicle.rejectionReason,
+      hasCrlv: Boolean(vehicle.crlvUrl),
+      hasPhotoFront: Boolean(vehicle.photoFrontUrl),
+      hasPhotoSide: Boolean(vehicle.photoSideUrl),
       createdAt: vehicle.createdAt
     })));
   } catch (error) {
@@ -1278,6 +1281,244 @@ app.post("/api/drivers/vehicles", auth, async (req, res) => {
 });
 
 
+
+
+app.put("/api/drivers/vehicles/:id", auth, async (req, res) => {
+  if (!role(req, Role.DRIVER)) {
+    return res.status(403).json({
+      error: "Apenas motoristas podem editar veículos."
+    });
+  }
+
+  const userId = (req as any).user.id;
+  const uploadedAssets: string[] = [];
+
+  try {
+    const driver = await prisma.driver.findUnique({
+      where: { userId }
+    });
+
+    if (!driver) {
+      return res.status(404).json({
+        error: "Cadastro de motorista não encontrado."
+      });
+    }
+
+    const existing = await prisma.driverVehicle.findFirst({
+      where: {
+        id: String(req.params.id),
+        driverId: driver.id
+      }
+    });
+
+    if (!existing) {
+      return res.status(404).json({
+        error: "Veículo não encontrado para este motorista."
+      });
+    }
+
+    const vehicleType = req.body.vehicleType;
+
+    if (!Object.values(VehicleType).includes(vehicleType)) {
+      return res.status(400).json({
+        error: "Selecione CAR ou MOTO."
+      });
+    }
+
+    const make = String(req.body.make || "").trim();
+    const model = String(req.body.model || "").trim();
+    const color = String(req.body.color || "").trim();
+    const plate = String(req.body.plate || "")
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, "");
+    const year = Number(req.body.year);
+
+    if (
+      !make || make.length > 50 ||
+      !model || model.length > 50 ||
+      !color || color.length > 30
+    ) {
+      return res.status(400).json({
+        error: "Informe marca, modelo e cor corretamente."
+      });
+    }
+
+    const currentYear = new Date().getFullYear();
+
+    if (
+      !Number.isInteger(year) ||
+      year < 1950 ||
+      year > currentYear + 1
+    ) {
+      return res.status(400).json({
+        error: "Ano do veículo inválido."
+      });
+    }
+
+    if (!/^[A-Z]{3}[0-9][A-Z0-9][0-9]{2}$/.test(plate)) {
+      return res.status(400).json({
+        error: "Placa inválida."
+      });
+    }
+
+    if (vehicleType !== existing.vehicleType) {
+      const typeOwner = await prisma.driverVehicle.findUnique({
+        where: {
+          driverId_vehicleType: {
+            driverId: driver.id,
+            vehicleType
+          }
+        }
+      });
+
+      if (typeOwner && typeOwner.id !== existing.id) {
+        return res.status(409).json({
+          error: "Você já possui outro cadastro para esse tipo de veículo. Edite o cadastro existente."
+        });
+      }
+    }
+
+    const plateOwner = await prisma.driverVehicle.findUnique({
+      where: { plate }
+    });
+
+    if (plateOwner && plateOwner.id !== existing.id) {
+      return res.status(409).json({
+        error: "Esta placa já está cadastrada em outro veículo."
+      });
+    }
+
+    const data: any = {
+      vehicleType,
+      make,
+      model,
+      year,
+      color,
+      plate,
+      status: DocumentStatus.PENDING,
+      rejectionReason: null,
+      reviewedAt: null
+    };
+
+    const hasNewCrlv =
+      req.body.crlv !== undefined &&
+      req.body.crlv !== null &&
+      req.body.crlv !== "";
+
+    const hasNewFront =
+      req.body.photoFront !== undefined &&
+      req.body.photoFront !== null &&
+      req.body.photoFront !== "";
+
+    const hasNewSide =
+      req.body.photoSide !== undefined &&
+      req.body.photoSide !== null &&
+      req.body.photoSide !== "";
+
+    if (hasNewCrlv) {
+      validateDriverFile(req.body.crlv);
+
+      const crlv = await uploadPrivateDriverFile(
+        req.body.crlv,
+        driver.id,
+        "veiculo-" + vehicleType,
+        "crlv"
+      );
+
+      uploadedAssets.push(crlv.publicId);
+      data.crlvUrl = crlv.publicId;
+      data.crlvFormat = crlv.format;
+    }
+
+    if (hasNewFront) {
+      const frontData = validateDriverFile(req.body.photoFront);
+
+      if (frontData.mime === "application/pdf") {
+        return res.status(400).json({
+          error: "A foto frontal deve ser uma imagem, não PDF."
+        });
+      }
+
+      const front = await uploadPrivateDriverFile(
+        req.body.photoFront,
+        driver.id,
+        "veiculo-" + vehicleType,
+        "frente"
+      );
+
+      uploadedAssets.push(front.publicId);
+      data.photoFrontUrl = front.publicId;
+      data.photoFrontFormat = front.format;
+    }
+
+    if (hasNewSide) {
+      const sideData = validateDriverFile(req.body.photoSide);
+
+      if (sideData.mime === "application/pdf") {
+        return res.status(400).json({
+          error: "A foto lateral deve ser uma imagem, não PDF."
+        });
+      }
+
+      const side = await uploadPrivateDriverFile(
+        req.body.photoSide,
+        driver.id,
+        "veiculo-" + vehicleType,
+        "lateral"
+      );
+
+      uploadedAssets.push(side.publicId);
+      data.photoSideUrl = side.publicId;
+      data.photoSideFormat = side.format;
+    }
+
+    if (
+      !(data.crlvUrl || existing.crlvUrl) ||
+      !(data.photoFrontUrl || existing.photoFrontUrl) ||
+      !(data.photoSideUrl || existing.photoSideUrl)
+    ) {
+      return res.status(400).json({
+        error: "O veículo precisa ter CRLV, foto frontal e foto lateral cadastrados."
+      });
+    }
+
+    const vehicle = await prisma.driverVehicle.update({
+      where: { id: existing.id },
+      data
+    });
+
+    return res.json({
+      message: "Veículo atualizado e enviado para nova análise.",
+      vehicle: {
+        id: vehicle.id,
+        vehicleType: vehicle.vehicleType,
+        status: vehicle.status,
+        rejectionReason: vehicle.rejectionReason
+      }
+    });
+  } catch (error: any) {
+    for (const publicId of uploadedAssets) {
+      try {
+        await cloudinary.uploader.destroy(publicId, {
+          resource_type: "image",
+          type: "authenticated"
+        });
+      } catch {}
+    }
+
+    console.error("Erro ao editar veículo:", error);
+
+    if (error?.code === "P2002") {
+      return res.status(409).json({
+        error: "Já existe um veículo cadastrado com esses dados exclusivos."
+      });
+    }
+
+    return res.status(400).json({
+      error: error.message || "Não foi possível editar o veículo."
+    });
+  }
+});
 
 const adminRateBuckets = new Map<string, { count: number; resetAt: number }>();
 
